@@ -24,6 +24,7 @@ type TokenConfig struct {
 	Name      string   `json:"name"`
 	ActorType string   `json:"actor_type,omitempty"` // "agent" (default) or "human"
 	Scopes    []string `json:"scopes"`
+	Boards    []string `json:"boards,omitempty"` // Optional list of allowed board IDs (empty = all boards)
 }
 
 type FileConfig struct {
@@ -61,6 +62,7 @@ type CLIOptions struct {
 	Token         string
 	AgentName     string
 	Scopes        string
+	Boards        string
 	RequireUIAuth bool
 }
 
@@ -117,6 +119,10 @@ func Load(opts CLIOptions) (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("token %q: %w", tc.Name, err)
 		}
+		boards, err := auth.ParseBoards(tc.Boards)
+		if err != nil {
+			return nil, fmt.Errorf("token %q: %w", tc.Name, err)
+		}
 		actorType := domain.ActorAgent
 		if tc.ActorType == string(domain.ActorHuman) {
 			actorType = domain.ActorHuman
@@ -131,6 +137,7 @@ func Load(opts CLIOptions) (*Config, error) {
 			ActorType: actorType,
 			TenantID:  cfg.TenantID,
 			Scopes:    scopes,
+			Boards:    boards,
 		})
 	}
 
@@ -144,6 +151,10 @@ func Load(opts CLIOptions) (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("cli scopes: %w", err)
 		}
+		boards, err := auth.ParseBoards([]string{opts.Boards})
+		if err != nil {
+			return nil, fmt.Errorf("cli boards: %w", err)
+		}
 		agentName := opts.AgentName
 		if agentName == "" {
 			agentName = "ai-agent"
@@ -154,6 +165,7 @@ func Load(opts CLIOptions) (*Config, error) {
 			ActorType: domain.ActorAgent,
 			TenantID:  cfg.TenantID,
 			Scopes:    scopes,
+			Boards:    boards,
 		})
 	}
 
@@ -171,6 +183,10 @@ func Load(opts CLIOptions) (*Config, error) {
 			}
 			scopes = parsed
 		}
+		boards, err := auth.ParseBoards([]string{opts.Boards})
+		if err != nil {
+			return nil, fmt.Errorf("cli boards: %w", err)
+		}
 		agentName := opts.AgentName
 		if agentName == "" {
 			agentName = "ai-agent"
@@ -182,6 +198,7 @@ func Load(opts CLIOptions) (*Config, error) {
 			ActorType: domain.ActorAgent,
 			TenantID:  cfg.TenantID,
 			Scopes:    scopes,
+			Boards:    boards,
 		})
 	}
 

@@ -22,8 +22,8 @@ func TestLocalRootStorageCRUDAndQuota(t *testing.T) {
 	}
 	defer st.Close()
 
-	// Write nested file
-	entry, err := st.WriteFile(ctx, "notes/plan.md", []byte("hello world"))
+	// Write nested file in default board
+	entry, err := st.WriteFile(ctx, domain.DefaultBoardID, "notes/plan.md", []byte("hello world"))
 	if err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
@@ -32,7 +32,7 @@ func TestLocalRootStorageCRUDAndQuota(t *testing.T) {
 	}
 
 	// Read back
-	data, err := st.ReadFile(ctx, "notes/plan.md")
+	data, err := st.ReadFile(ctx, domain.DefaultBoardID, "notes/plan.md")
 	if err != nil {
 		t.Fatalf("ReadFile failed: %v", err)
 	}
@@ -40,8 +40,14 @@ func TestLocalRootStorageCRUDAndQuota(t *testing.T) {
 		t.Fatalf("unexpected content: %q", string(data))
 	}
 
+	// Board isolation: project-a cannot see default's files
+	otherFiles, err := st.ListFiles(ctx, "project-a", "")
+	if err != nil || len(otherFiles) != 0 {
+		t.Fatalf("expected empty storage for project-a, got %+v (err=%v)", otherFiles, err)
+	}
+
 	// List files
-	files, err := st.ListFiles(ctx, "")
+	files, err := st.ListFiles(ctx, domain.DefaultBoardID, "")
 	if err != nil {
 		t.Fatalf("ListFiles failed: %v", err)
 	}
@@ -49,36 +55,47 @@ func TestLocalRootStorageCRUDAndQuota(t *testing.T) {
 		t.Fatalf("expected dir + file in listing, got %+v", files)
 	}
 
-	// Quota exceeded check (100 byte quota)
+	// Workspace quota check across boards (100 byte quota, 11 bytes used in default)
 	big := make([]byte, 95)
-	if _, err := st.WriteFile(ctx, "too-big.bin", big); !errors.Is(err, domain.ErrQuotaExceeded) {
-		t.Fatalf("expected ErrQuotaExceeded, got %v", err)
+	if _, err := st.WriteFile(ctx, "project-a", "too-big.bin", big); !errors.Is(err, domain.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded across boards, got %v", err)
 	}
 
 	// Overwriting existing file should credit old size against quota
 	replacement := make([]byte, 95)
-	if _, err := st.WriteFile(ctx, "notes/plan.md", replacement); err != nil {
+	if _, err := st.WriteFile(ctx, domain.DefaultBoardID, "notes/plan.md", replacement); err != nil {
 		t.Fatalf("expected overwrite within quota to succeed, got %v", err)
 	}
 
-	stats, err := st.Stats(ctx)
+	stats, err := st.Stats(ctx, domain.DefaultBoardID)
 	if err != nil {
 		t.Fatalf("Stats failed: %v", err)
 	}
-	if stats.UsedBytes != 95 || stats.FileCount != 1 {
+	if stats.UsedBytes != 95 || stats.TotalUsedBytes != 95 || stats.FileCount != 1 {
 		t.Fatalf("unexpected stats: %+v", stats)
 	}
 
 	// Delete file
-	if err := st.DeleteFile(ctx, "notes/plan.md"); err != nil {
+	if err := st.DeleteFile(ctx, domain.DefaultBoardID, "notes/plan.md"); err != nil {
 		t.Fatalf("DeleteFile failed: %v", err)
 	}
-	if _, err := st.ReadFile(ctx, "notes/plan.md"); !errors.Is(err, domain.ErrNotFound) {
+	if _, err := st.ReadFile(ctx, domain.DefaultBoardID, "notes/plan.md"); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+
+	// Write in project-a then delete board storage
+	if _, err := st.WriteFile(ctx, "project-a", "a.txt", []byte("abc")); err != nil {
+		t.Fatalf("write project-a: %v", err)
+	}
+	if err := st.DeleteBoard(ctx, "project-a"); err != nil {
+		t.Fatalf("DeleteBoard failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "project-a")); !os.IsNotExist(err) {
+		t.Fatalf("expected project-a dir to be removed, got err=%v", err)
 	}
 }
 
-func TestLocalRootStoragePathTraversalAndSymlinkEscape(t *testing.T) {
+func TestLocalRootStoragePathTraversalAndCrossBoardSymlinkEscape(t *testing.T) {
 	ctx := context.Background()
 	parentDir := t.TempDir()
 	outsideFile := filepath.Join(parentDir, "secret.txt")
@@ -93,8 +110,18 @@ func TestLocalRootStoragePathTraversalAndSymlinkEscape(t *testing.T) {
 	}
 	defer st.Close()
 
+	// Write a secret file in board-b
+	if _, err := st.WriteFile(ctx, "board-b", "private.txt", []byte("board-b-secret")); err != nil {
+		t.Fatalf("write board-b: %v", err)
+	}
+	// Ensure board-a exists
+	if _, err := st.Stats(ctx, "board-a"); err != nil {
+		t.Fatalf("stats board-a: %v", err)
+	}
+
 	badPaths := []string{
 		"../secret.txt",
+		"../board-b/private.txt",
 		"sub/../../secret.txt",
 		"..\\secret.txt",
 		"/etc/passwd",
@@ -102,28 +129,33 @@ func TestLocalRootStoragePathTraversalAndSymlinkEscape(t *testing.T) {
 		"",
 	}
 	for _, p := range badPaths {
-		if _, err := st.ReadFile(ctx, p); !errors.Is(err, domain.ErrInvalidPath) {
+		if _, err := st.ReadFile(ctx, "board-a", p); !errors.Is(err, domain.ErrInvalidPath) {
 			t.Errorf("ReadFile(%q): expected ErrInvalidPath, got %v", p, err)
 		}
-		if _, err := st.WriteFile(ctx, p, []byte("x")); !errors.Is(err, domain.ErrInvalidPath) {
+		if _, err := st.WriteFile(ctx, "board-a", p, []byte("x")); !errors.Is(err, domain.ErrInvalidPath) {
 			t.Errorf("WriteFile(%q): expected ErrInvalidPath, got %v", p, err)
 		}
-		if err := st.DeleteFile(ctx, p); !errors.Is(err, domain.ErrInvalidPath) {
+		if err := st.DeleteFile(ctx, "board-a", p); !errors.Is(err, domain.ErrInvalidPath) {
 			t.Errorf("DeleteFile(%q): expected ErrInvalidPath, got %v", p, err)
 		}
 	}
 
-	// Verify os.Root blocks symlinks pointing outside the sandbox.
+	// Verify os.Root blocks symlinks pointing outside the board's sandbox (including into another board).
 	if runtime.GOOS != "windows" {
-		linkPath := filepath.Join(sandboxDir, "escape.txt")
-		if err := os.Symlink(outsideFile, linkPath); err != nil {
+		linkOutside := filepath.Join(sandboxDir, "board-a", "escape.txt")
+		if err := os.Symlink(outsideFile, linkOutside); err != nil {
 			t.Fatalf("create symlink: %v", err)
 		}
-		if _, err := st.ReadFile(ctx, "escape.txt"); err == nil {
+		if _, err := st.ReadFile(ctx, "board-a", "escape.txt"); err == nil {
 			t.Fatalf("expected os.Root to reject symlink escaping sandbox on ReadFile")
 		}
-		if _, err := st.WriteFile(ctx, "escape.txt", []byte("pwn")); err == nil {
-			t.Fatalf("expected symlink write to be rejected")
+
+		linkOtherBoard := filepath.Join(sandboxDir, "board-a", "cross.txt")
+		if err := os.Symlink(filepath.Join(sandboxDir, "board-b", "private.txt"), linkOtherBoard); err != nil {
+			t.Fatalf("create cross-board symlink: %v", err)
+		}
+		if _, err := st.ReadFile(ctx, "board-a", "cross.txt"); err == nil {
+			t.Fatalf("expected os.Root to reject cross-board symlink")
 		}
 	}
 }

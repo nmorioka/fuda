@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -15,7 +17,8 @@ import (
 )
 
 func (s *Server) handleStorageStats(w http.ResponseWriter, r *http.Request) {
-	stats, err := s.storage.Stats(r.Context())
+	boardID := r.URL.Query().Get("board_id")
+	stats, err := s.storage.Stats(r.Context(), boardID)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -24,13 +27,14 @@ func (s *Server) handleStorageStats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
+	boardID := r.URL.Query().Get("board_id")
 	dir := r.URL.Query().Get("path")
-	files, err := s.storage.ListFiles(r.Context(), dir)
+	files, err := s.storage.ListFiles(r.Context(), boardID, dir)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	stats, err := s.storage.Stats(r.Context())
+	stats, err := s.storage.Stats(r.Context(), boardID)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -42,23 +46,56 @@ func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStorageRead(w http.ResponseWriter, r *http.Request) {
+	boardID := r.URL.Query().Get("board_id")
 	filePath := r.URL.Query().Get("path")
-	data, err := s.storage.ReadFile(r.Context(), filePath)
-	if err != nil {
-		writeError(w, err)
+	isDownload := r.URL.Query().Get("download") == "1"
+	isInline := r.URL.Query().Get("inline") == "1"
+
+	if isDownload || isInline {
+		rc, entry, err := s.storage.OpenFile(r.Context(), boardID, filePath)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		defer rc.Close()
+
+		// Sniff up to 512 bytes for content-type detection without buffering the whole file.
+		var sniffBuf [512]byte
+		n, readErr := io.ReadFull(rc, sniffBuf[:])
+		if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+			writeError(w, readErr)
+			return
+		}
+		head := sniffBuf[:n]
+
+		ct := mime.TypeByExtension(strings.ToLower(filepath.Ext(entry.Name)))
+		if ct == "" {
+			if len(head) > 0 {
+				ct = http.DetectContentType(head)
+			} else {
+				ct = "application/octet-stream"
+			}
+		}
+
+		disposition := "attachment"
+		if isInline && isSafeInlineContentType(ct) {
+			disposition = "inline"
+		}
+
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Content-Length", strconv.FormatInt(entry.Size, 10))
+		w.Header().Set("Content-Disposition", fmt.Sprintf("%s; filename=%q", disposition, entry.Name))
+		w.WriteHeader(http.StatusOK)
+
+		reader := io.MultiReader(bytes.NewReader(head), rc)
+		_, _ = io.Copy(w, reader)
 		return
 	}
 
-	if r.URL.Query().Get("download") == "1" {
-		name := filepath.Base(filePath)
-		ct := mime.TypeByExtension(filepath.Ext(name))
-		if ct == "" {
-			ct = http.DetectContentType(data)
-		}
-		w.Header().Set("Content-Type", ct)
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(data)
+	data, err := s.storage.ReadFile(r.Context(), boardID, filePath)
+	if err != nil {
+		writeError(w, err)
 		return
 	}
 
@@ -74,8 +111,19 @@ func (s *Server) handleStorageRead(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func isSafeInlineContentType(ct string) bool {
+	base := strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
+	switch base {
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp",
+		"application/pdf", "text/plain", "text/csv", "application/json":
+		return true
+	}
+	return strings.HasPrefix(base, "audio/") || strings.HasPrefix(base, "video/")
+}
+
 func (s *Server) handleStorageWrite(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		BoardID string `json:"board_id"`
 		Path    string `json:"path"`
 		Content string `json:"content"`
 	}
@@ -83,7 +131,11 @@ func (s *Server) handleStorageWrite(w http.ResponseWriter, r *http.Request) {
 		writeError(w, domain.ErrInvalidInput)
 		return
 	}
-	entry, err := s.storage.WriteFile(r.Context(), body.Path, []byte(body.Content))
+	boardID := body.BoardID
+	if boardID == "" {
+		boardID = r.URL.Query().Get("board_id")
+	}
+	entry, err := s.storage.WriteFile(r.Context(), boardID, body.Path, []byte(body.Content))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -109,6 +161,10 @@ func (s *Server) handleStorageUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	boardID := strings.TrimSpace(r.FormValue("board_id"))
+	if boardID == "" {
+		boardID = r.URL.Query().Get("board_id")
+	}
 	dir := strings.TrimSpace(r.FormValue("dir"))
 	targetPath := strings.TrimSpace(r.FormValue("path"))
 	if targetPath == "" {
@@ -120,7 +176,7 @@ func (s *Server) handleStorageUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	entry, err := s.storage.WriteFile(r.Context(), targetPath, data)
+	entry, err := s.storage.WriteFile(r.Context(), boardID, targetPath, data)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -129,8 +185,9 @@ func (s *Server) handleStorageUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStorageDelete(w http.ResponseWriter, r *http.Request) {
+	boardID := r.URL.Query().Get("board_id")
 	filePath := r.URL.Query().Get("path")
-	if err := s.storage.DeleteFile(r.Context(), filePath); err != nil {
+	if err := s.storage.DeleteFile(r.Context(), boardID, filePath); err != nil {
 		writeError(w, err)
 		return
 	}

@@ -57,12 +57,38 @@ func ParseScopes(raw []string) ([]Scope, error) {
 	return out, nil
 }
 
+func ParseBoards(raw []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		for _, part := range strings.Split(item, ",") {
+			b := strings.TrimSpace(part)
+			if b == "" {
+				continue
+			}
+			if b == "*" {
+				// Wildcard means unrestricted access to all boards.
+				return nil, nil
+			}
+			if !domain.ValidBoardID(b) {
+				return nil, fmt.Errorf("%w: invalid board id %q (use lowercase letters, digits, '-' or '_')", domain.ErrInvalidInput, b)
+			}
+			if _, ok := seen[b]; !ok {
+				seen[b] = struct{}{}
+				out = append(out, b)
+			}
+		}
+	}
+	return out, nil
+}
+
 // Principal represents the authenticated identity injected into request context.
 type Principal struct {
-	TenantID  string
-	ActorType domain.ActorType
-	ActorName string
-	Scopes    map[Scope]struct{}
+	TenantID      string
+	ActorType     domain.ActorType
+	ActorName     string
+	Scopes        map[Scope]struct{}
+	AllowedBoards []string // Empty means all boards are accessible.
 }
 
 func (p Principal) HasScope(s Scope) bool {
@@ -83,7 +109,31 @@ func (p Principal) ScopeList() []Scope {
 	return out
 }
 
-func NewPrincipal(tenantID string, actorType domain.ActorType, actorName string, scopes []Scope) Principal {
+func (p Principal) HasAllBoardsAccess() bool {
+	return len(p.AllowedBoards) == 0
+}
+
+func (p Principal) CanAccessBoard(boardID string) bool {
+	if len(p.AllowedBoards) == 0 {
+		return true
+	}
+	for _, b := range p.AllowedBoards {
+		if b == "*" || b == boardID {
+			return true
+		}
+	}
+	return false
+}
+
+// DefaultBoardID returns the sole allowed board for a single-board token, or "default".
+func (p Principal) DefaultBoardID() string {
+	if len(p.AllowedBoards) == 1 && p.AllowedBoards[0] != "*" {
+		return p.AllowedBoards[0]
+	}
+	return domain.DefaultBoardID
+}
+
+func NewPrincipal(tenantID string, actorType domain.ActorType, actorName string, scopes []Scope, allowedBoards ...string) Principal {
 	if tenantID == "" {
 		tenantID = DefaultTenantID
 	}
@@ -91,11 +141,22 @@ func NewPrincipal(tenantID string, actorType domain.ActorType, actorName string,
 	for _, s := range scopes {
 		scopeSet[s] = struct{}{}
 	}
+	var boards []string
+	for _, b := range allowedBoards {
+		if b == "*" {
+			boards = nil
+			break
+		}
+		if b != "" {
+			boards = append(boards, b)
+		}
+	}
 	return Principal{
-		TenantID:  tenantID,
-		ActorType: actorType,
-		ActorName: actorName,
-		Scopes:    scopeSet,
+		TenantID:      tenantID,
+		ActorType:     actorType,
+		ActorName:     actorName,
+		Scopes:        scopeSet,
+		AllowedBoards: boards,
 	}
 }
 
@@ -144,13 +205,26 @@ func RequireScope(ctx context.Context, scope Scope) (Principal, error) {
 	return p, nil
 }
 
-// TokenRecord defines an API token and its associated identity and scopes.
+// RequireBoardAccess verifies that ctx's Principal is allowed to access boardID.
+func RequireBoardAccess(ctx context.Context, boardID string) (Principal, error) {
+	p, ok := FromContext(ctx)
+	if !ok {
+		return Principal{}, domain.ErrUnauthorized
+	}
+	if !p.CanAccessBoard(boardID) {
+		return Principal{}, fmt.Errorf("%w: token is not permitted to access board %q", domain.ErrForbidden, boardID)
+	}
+	return p, nil
+}
+
+// TokenRecord defines an API token and its associated identity, scopes, and optional board restrictions.
 type TokenRecord struct {
 	Token     string
 	Name      string
 	ActorType domain.ActorType
 	TenantID  string
 	Scopes    []Scope
+	Boards    []string // Empty means access to all boards.
 }
 
 // Authenticator resolves Bearer tokens into Principals.
@@ -192,7 +266,7 @@ func (a *Authenticator) Authenticate(token string) (Principal, bool) {
 	if name == "" {
 		name = "agent"
 	}
-	return NewPrincipal(tenantID, actorType, name, matched.Scopes), true
+	return NewPrincipal(tenantID, actorType, name, matched.Scopes, matched.Boards...), true
 }
 
 // TokenSummary exposes non-secret metadata for display in the local Web UI.
@@ -200,6 +274,7 @@ type TokenSummary struct {
 	Name      string           `json:"name"`
 	ActorType domain.ActorType `json:"actor_type"`
 	Scopes    []Scope          `json:"scopes"`
+	Boards    []string         `json:"boards"`
 	Prefix    string           `json:"prefix"`
 }
 
@@ -210,10 +285,15 @@ func (a *Authenticator) Summaries() []TokenSummary {
 		if len(prefix) > 8 {
 			prefix = prefix[:8] + "..."
 		}
+		boards := t.Boards
+		if boards == nil {
+			boards = []string{}
+		}
 		out = append(out, TokenSummary{
 			Name:      t.Name,
 			ActorType: t.ActorType,
 			Scopes:    t.Scopes,
+			Boards:    boards,
 			Prefix:    prefix,
 		})
 	}

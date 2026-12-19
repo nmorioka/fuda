@@ -1,32 +1,43 @@
 import { useEffect, useState } from 'react';
 import { Bot, RefreshCw, User } from 'lucide-react';
 import { api, formatRelativeTime } from '../api';
-import type { AuditLog } from '../types';
+import type { AuditLog, Board } from '../types';
 
 interface AuditLogViewProps {
+  activeBoardId: string;
+  boards: Board[];
   refreshSignal: number;
 }
 
 const ACTION_BADGE: Record<string, string> = {
+  'board.created': 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  'board.updated': 'bg-blue-50 text-blue-700 border-blue-200',
+  'board.deleted': 'bg-rose-50 text-rose-700 border-rose-200',
   'task.created': 'bg-emerald-50 text-emerald-700 border-emerald-200',
   'task.updated': 'bg-blue-50 text-blue-700 border-blue-200',
   'task.moved': 'bg-indigo-50 text-indigo-700 border-indigo-200',
   'task.deleted': 'bg-rose-50 text-rose-700 border-rose-200',
   'comment.added': 'bg-amber-50 text-amber-700 border-amber-200',
+  'attachment.added': 'bg-violet-50 text-violet-700 border-violet-200',
+  'attachment.deleted': 'bg-rose-50 text-rose-700 border-rose-200',
   'storage.written': 'bg-cyan-50 text-cyan-700 border-cyan-200',
   'storage.deleted': 'bg-rose-50 text-rose-700 border-rose-200',
 };
 
-export function AuditLogView({ refreshSignal }: AuditLogViewProps) {
+export function AuditLogView({ activeBoardId, boards, refreshSignal }: AuditLogViewProps) {
   const [logs, setLogs] = useState<AuditLog[]>([]);
   const [loading, setLoading] = useState(true);
+  const [boardFilter, setBoardFilter] = useState<string>('current');
   const [actorFilter, setActorFilter] = useState('');
   const [targetFilter, setTargetFilter] = useState('');
   const [error, setError] = useState<string | null>(null);
 
+  const resolvedBoardFilter = boardFilter === 'current' ? activeBoardId : boardFilter;
+
   const load = async () => {
     try {
       const data = await api.listAudit({
+        board_id: resolvedBoardFilter || undefined,
         actor_type: actorFilter || undefined,
         target_type: targetFilter || undefined,
         limit: 150,
@@ -43,7 +54,7 @@ export function AuditLogView({ refreshSignal }: AuditLogViewProps) {
   useEffect(() => {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [actorFilter, targetFilter, refreshSignal]);
+  }, [resolvedBoardFilter, actorFilter, targetFilter, refreshSignal]);
 
   return (
     <div className="space-y-4">
@@ -56,6 +67,20 @@ export function AuditLogView({ refreshSignal }: AuditLogViewProps) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={boardFilter}
+            onChange={(e) => setBoardFilter(e.target.value)}
+            className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-700 focus:border-indigo-500 focus:outline-none"
+          >
+            <option value="current">Current Board ({activeBoardId})</option>
+            <option value="">All Boards</option>
+            {boards.map((b) => (
+              <option key={b.id} value={b.id}>
+                Board: {b.name} ({b.id})
+              </option>
+            ))}
+          </select>
+
           <select
             value={actorFilter}
             onChange={(e) => setActorFilter(e.target.value)}
@@ -72,6 +97,7 @@ export function AuditLogView({ refreshSignal }: AuditLogViewProps) {
             className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-700 focus:border-indigo-500 focus:outline-none"
           >
             <option value="">All Targets</option>
+            <option value="board">Boards</option>
             <option value="task">Tasks</option>
             <option value="comment">Comments</option>
             <option value="file">Storage Files</option>
@@ -100,6 +126,7 @@ export function AuditLogView({ refreshSignal }: AuditLogViewProps) {
             <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] uppercase tracking-wider text-slate-500">
               <tr>
                 <th className="px-4 py-3 font-semibold">Time</th>
+                <th className="px-4 py-3 font-semibold">Board</th>
                 <th className="px-4 py-3 font-semibold">Actor</th>
                 <th className="px-4 py-3 font-semibold">Action</th>
                 <th className="px-4 py-3 font-semibold">Summary</th>
@@ -109,13 +136,13 @@ export function AuditLogView({ refreshSignal }: AuditLogViewProps) {
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={5} className="px-4 py-10 text-center text-slate-400">
+                  <td colSpan={6} className="px-4 py-10 text-center text-slate-400">
                     Loading audit logs...
                   </td>
                 </tr>
               ) : logs.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="px-4 py-10 text-center text-slate-400">
+                  <td colSpan={6} className="px-4 py-10 text-center text-slate-400">
                     No audit entries match the current filter.
                   </td>
                 </tr>
@@ -131,6 +158,11 @@ export function AuditLogView({ refreshSignal }: AuditLogViewProps) {
                         title={new Date(entry.created_at).toLocaleString()}
                       >
                         {formatRelativeTime(entry.created_at)}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3">
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600">
+                          {entry.board_id}
+                        </span>
                       </td>
                       <td className="whitespace-nowrap px-4 py-3">
                         <span

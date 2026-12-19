@@ -5,7 +5,7 @@
   "require_ui_auth": false,
   "tokens": [
     {
-      "name": "claude-agent",
+      "name": "workspace-admin-agent",
       "token": "fuda_replace_with_strong_secret_1",
       "actor_type": "agent",
       "scopes": [
@@ -16,9 +16,26 @@
       ]
     },
     {
-      "name": "readonly-reviewer",
+      "name": "project-a-token",
       "token": "fuda_replace_with_strong_secret_2",
       "actor_type": "agent",
+      "boards": [
+        "project-a"
+      ],
+      "scopes": [
+        "kanban:read",
+        "kanban:write",
+        "storage:read",
+        "storage:write"
+      ]
+    },
+    {
+      "name": "readonly-reviewer",
+      "token": "fuda_replace_with_strong_secret_3",
+      "actor_type": "agent",
+      "boards": [
+        "default"
+      ],
       "scopes": [
         "kanban:read",
         "storage:read"

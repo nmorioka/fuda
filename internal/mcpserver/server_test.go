@@ -37,8 +37,8 @@ func setupTestServer(t *testing.T) (*httptest.Server, *sqlite.Store, *eventbus.M
 	t.Cleanup(func() { _ = st.Close() })
 
 	bus := eventbus.NewMemoryBus()
-	kanbanSvc := service.NewKanbanService(dbStore, dbStore, bus)
-	storageSvc := service.NewStorageService(st, dbStore, bus)
+	kanbanSvc := service.NewKanbanService(dbStore, dbStore, bus, st)
+	storageSvc := service.NewStorageService(st, dbStore, dbStore, bus)
 
 	authenticator := auth.NewAuthenticator([]auth.TokenRecord{
 		{
@@ -54,6 +54,14 @@ func setupTestServer(t *testing.T) (*httptest.Server, *sqlite.Store, *eventbus.M
 			ActorType: domain.ActorAgent,
 			TenantID:  auth.DefaultTenantID,
 			Scopes:    []auth.Scope{auth.ScopeKanbanRead, auth.ScopeStorageRead},
+		},
+		{
+			Token:     "tok-project-a",
+			Name:      "project-a-token",
+			ActorType: domain.ActorAgent,
+			TenantID:  auth.DefaultTenantID,
+			Scopes:    auth.AllScopes,
+			Boards:    []string{"project-a"},
 		},
 	})
 
@@ -206,5 +214,86 @@ func TestMCPAuthScopesAndRealtimeBroadcast(t *testing.T) {
 	}
 	if len(logs) != 4 {
 		t.Fatalf("expected 4 agent audit logs, got %d", len(logs))
+	}
+}
+
+func TestMCPProjectScopedBoardTokenIsolation(t *testing.T) {
+	ts, _, _ := setupTestServer(t)
+
+	// 1. Admin token creates board "project-a" via MCP
+	_, res := callMCPTool(t, ts.URL, "tok-full", "kanban_create_board", map[string]any{
+		"id":   "project-a",
+		"name": "Project A",
+	})
+	if isErr, _ := res["result"].(map[string]any)["isError"].(bool); isErr {
+		t.Fatalf("create board failed: %+v", res)
+	}
+
+	// Create a task and file on default board (should be invisible to project-a token)
+	_, res = callMCPTool(t, ts.URL, "tok-full", "kanban_create_task", map[string]any{
+		"board_id": "default",
+		"title":    "Default Board Secret Task",
+	})
+	defaultTaskText := res["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	var defaultTask domain.Task
+	_ = json.Unmarshal([]byte(defaultTaskText), &defaultTask)
+
+	_, _ = callMCPTool(t, ts.URL, "tok-full", "storage_write_file", map[string]any{
+		"board_id": "default",
+		"path":     "secret.md",
+		"content":  "default board secret",
+	})
+
+	// 2. Project-a token calling kanban_list_boards only sees project-a
+	_, res = callMCPTool(t, ts.URL, "tok-project-a", "kanban_list_boards", map[string]any{})
+	boardsText := res["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(boardsText, `"project-a"`) || strings.Contains(boardsText, `"default"`) {
+		t.Fatalf("expected only project-a in list_boards, got: %s", boardsText)
+	}
+
+	// 3. Project-a token omitting board_id automatically creates task & file inside project-a
+	_, res = callMCPTool(t, ts.URL, "tok-project-a", "kanban_create_task", map[string]any{
+		"title": "Project A Task",
+	})
+	if isErr, _ := res["result"].(map[string]any)["isError"].(bool); isErr {
+		t.Fatalf("project-a create task failed: %+v", res)
+	}
+	paTaskText := res["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	var paTask domain.Task
+	_ = json.Unmarshal([]byte(paTaskText), &paTask)
+	if paTask.BoardID != "project-a" {
+		t.Fatalf("expected task board_id=project-a, got %q", paTask.BoardID)
+	}
+
+	_, res = callMCPTool(t, ts.URL, "tok-project-a", "storage_write_file", map[string]any{
+		"path":    "notes.md",
+		"content": "project a notes",
+	})
+	if isErr, _ := res["result"].(map[string]any)["isError"].(bool); isErr {
+		t.Fatalf("project-a write file failed: %+v", res)
+	}
+
+	// 4. Project-a token is forbidden from accessing default board tasks, files, or creating boards
+	_, res = callMCPTool(t, ts.URL, "tok-project-a", "kanban_list_tasks", map[string]any{"board_id": "default"})
+	if isErr, _ := res["result"].(map[string]any)["isError"].(bool); !isErr {
+		t.Fatalf("expected forbidden error for default board list_tasks, got %+v", res)
+	}
+
+	_, res = callMCPTool(t, ts.URL, "tok-project-a", "kanban_get_task", map[string]any{"task_id": defaultTask.ID})
+	if isErr, _ := res["result"].(map[string]any)["isError"].(bool); !isErr {
+		t.Fatalf("expected forbidden error for default board get_task, got %+v", res)
+	}
+
+	_, res = callMCPTool(t, ts.URL, "tok-project-a", "storage_read_file", map[string]any{
+		"board_id": "default",
+		"path":     "secret.md",
+	})
+	if isErr, _ := res["result"].(map[string]any)["isError"].(bool); !isErr {
+		t.Fatalf("expected forbidden error for default board storage_read_file, got %+v", res)
+	}
+
+	_, res = callMCPTool(t, ts.URL, "tok-project-a", "kanban_create_board", map[string]any{"name": "Sneaky"})
+	if isErr, _ := res["result"].(map[string]any)["isError"].(bool); !isErr {
+		t.Fatalf("expected forbidden error for board-restricted create_board, got %+v", res)
 	}
 }

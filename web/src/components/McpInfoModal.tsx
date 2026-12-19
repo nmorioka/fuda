@@ -109,7 +109,21 @@ export function McpInfoModal({ info, onClose }: McpInfoModalProps) {
                         {t.prefix}
                       </span>
                     </div>
-                    <div className="flex flex-wrap gap-1">
+                    <div className="flex flex-wrap items-center gap-1">
+                      {t.boards && t.boards.length > 0 ? (
+                        t.boards.map((b) => (
+                          <span
+                            key={`board-${b}`}
+                            className="rounded-md bg-emerald-50 px-1.5 py-0.5 font-mono text-[11px] text-emerald-700"
+                          >
+                            board:{b}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600">
+                          all boards
+                        </span>
+                      )}
                       {t.scopes.map((s) => (
                         <span
                           key={s}

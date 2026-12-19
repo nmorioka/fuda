@@ -33,6 +33,7 @@ func main() {
 	flag.StringVar(&opts.Token, "token", "", "API Bearer token for AI agents (auto-generated if omitted)")
 	flag.StringVar(&opts.AgentName, "agent-name", "", "Display name for CLI --token actor (default ai-agent)")
 	flag.StringVar(&opts.Scopes, "scopes", "", "Comma-separated scopes for CLI --token (default all scopes)")
+	flag.StringVar(&opts.Boards, "boards", "", "Comma-separated board IDs allowed for CLI --token (default all boards)")
 	flag.BoolVar(&opts.RequireUIAuth, "require-ui-auth", false, "Require Bearer token authentication for the Web UI as well")
 	flag.Parse()
 
@@ -59,8 +60,8 @@ func main() {
 	defer localStorage.Close()
 
 	bus := eventbus.NewMemoryBus()
-	kanbanSvc := service.NewKanbanService(dbStore, dbStore, bus)
-	storageSvc := service.NewStorageService(localStorage, dbStore, bus)
+	kanbanSvc := service.NewKanbanService(dbStore, dbStore, bus, localStorage)
+	storageSvc := service.NewStorageService(localStorage, dbStore, dbStore, bus)
 	authenticator := auth.NewAuthenticator(cfg.Tokens)
 	mcpSrv := mcpserver.New(kanbanSvc, storageSvc)
 

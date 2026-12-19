@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   MessageSquare,
+  Paperclip,
   Plus,
   User,
 } from 'lucide-react';
@@ -155,6 +156,12 @@ export function KanbanBoard({
                             <MessageSquare className="h-3 w-3" />
                             {task.comment_count}
                           </span>
+                          {task.attachment_count > 0 && (
+                            <span className="inline-flex items-center gap-1 text-slate-500">
+                              <Paperclip className="h-3 w-3" />
+                              {task.attachment_count}
+                            </span>
+                          )}
                           {task.assignee && (
                             <span className="max-w-[7rem] truncate rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
                               @{task.assignee}

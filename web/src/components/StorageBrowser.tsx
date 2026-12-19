@@ -14,6 +14,8 @@ import { api, formatBytes, formatRelativeTime } from '../api';
 import type { FileEntry, StorageStats } from '../types';
 
 interface StorageBrowserProps {
+  boardId: string;
+  boardName: string;
   files: FileEntry[];
   stats: StorageStats | null;
   refreshSignal: number;
@@ -21,6 +23,8 @@ interface StorageBrowserProps {
 }
 
 export function StorageBrowser({
+  boardId,
+  boardName,
   files,
   stats,
   refreshSignal,
@@ -42,11 +46,30 @@ export function StorageBrowser({
 
   const isDirty = selectedPath !== null && isText && content !== savedContent;
 
+  useEffect(() => {
+    // Clear selected file when switching boards.
+    setSelectedPath(null);
+    setContent('');
+    setSavedContent('');
+    setError(null);
+  }, [boardId]);
+
   const loadFile = async (path: string) => {
     setLoadingFile(true);
     setError(null);
+    const isImageOrPdf = /\.(png|jpe?g|gif|webp|avif|bmp|pdf)$/i.test(path);
+    if (isImageOrPdf) {
+      const entry = files.find((f) => f.path === path);
+      setSelectedPath(path);
+      setIsText(false);
+      setFileSize(entry?.size ?? 0);
+      setContent('');
+      setSavedContent('');
+      setLoadingFile(false);
+      return;
+    }
     try {
-      const data = await api.readFile(path);
+      const data = await api.readFile(boardId, path);
       setSelectedPath(path);
       setIsText(data.is_text);
       setFileSize(data.size);
@@ -80,7 +103,7 @@ export function StorageBrowser({
     setSaving(true);
     setError(null);
     try {
-      const entry = await api.writeFile(selectedPath, content);
+      const entry = await api.writeFile(boardId, selectedPath, content);
       setSavedContent(content);
       setFileSize(entry.size);
       await onRefresh();
@@ -97,7 +120,7 @@ export function StorageBrowser({
     if (!cleaned) return;
     setError(null);
     try {
-      await api.writeFile(cleaned, '');
+      await api.writeFile(boardId, cleaned, '');
       setNewFilePath('');
       setCreating(false);
       await onRefresh();
@@ -113,7 +136,7 @@ export function StorageBrowser({
     if (!file) return;
     setError(null);
     try {
-      const entry = await api.uploadFile(file);
+      const entry = await api.uploadFile(boardId, file);
       await onRefresh();
       await loadFile(entry.path);
     } catch (err) {
@@ -125,7 +148,7 @@ export function StorageBrowser({
     if (!window.confirm(`Delete "${targetPath}"?`)) return;
     setError(null);
     try {
-      await api.deleteFile(targetPath);
+      await api.deleteFile(boardId, targetPath);
       if (selectedPath === targetPath) {
         setSelectedPath(null);
         setContent('');
@@ -137,9 +160,10 @@ export function StorageBrowser({
     }
   };
 
+  const workspaceUsed = stats?.total_used_bytes ?? stats?.used_bytes ?? 0;
   const usedPct =
     stats && stats.quota_bytes > 0
-      ? Math.min(100, (stats.used_bytes / stats.quota_bytes) * 100)
+      ? Math.min(100, (workspaceUsed / stats.quota_bytes) * 100)
       : 0;
 
   const visibleFiles = files.filter((f) =>
@@ -154,15 +178,18 @@ export function StorageBrowser({
             <HardDrive className="h-5 w-5" />
           </div>
           <div>
-            <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-              <span>Sandboxed Storage</span>
+            <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900">
+              <span>{boardName} Storage</span>
+              <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-indigo-700">
+                storage/{boardId}/
+              </span>
               <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-emerald-700">
                 os.Root
               </span>
             </div>
             <p className="text-xs text-slate-500">
               {stats
-                ? `${formatBytes(stats.used_bytes)} of ${formatBytes(stats.quota_bytes)} used · ${stats.file_count} files`
+                ? `Board: ${formatBytes(stats.used_bytes)} (${stats.file_count} files) · Workspace: ${formatBytes(workspaceUsed)} / ${formatBytes(stats.quota_bytes)}`
                 : 'Loading storage stats...'}
             </p>
           </div>
@@ -338,7 +365,7 @@ export function StorageBrowser({
 
                 <div className="flex items-center gap-2">
                   <a
-                    href={api.downloadUrl(selectedPath)}
+                    href={api.downloadUrl(boardId, selectedPath)}
                     className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
                   >
                     <Download className="h-3.5 w-3.5" />
@@ -369,11 +396,25 @@ export function StorageBrowser({
                   spellCheck={false}
                   className="flex-1 resize-none bg-slate-50/40 p-4 font-mono text-xs leading-relaxed text-slate-800 focus:bg-white focus:outline-none"
                 />
+              ) : /\.(png|jpe?g|gif|webp|avif|bmp)$/i.test(selectedPath) ? (
+                <div className="flex flex-1 items-center justify-center bg-slate-50/70 p-6">
+                  <img
+                    src={api.previewUrl(boardId, selectedPath)}
+                    alt={selectedPath}
+                    className="max-h-[28rem] max-w-full rounded-xl border border-slate-200 object-contain shadow-xs"
+                  />
+                </div>
+              ) : /\.pdf$/i.test(selectedPath) ? (
+                <iframe
+                  src={api.previewUrl(boardId, selectedPath)}
+                  title={selectedPath}
+                  className="h-[32rem] w-full flex-1 border-0 bg-slate-100"
+                />
               ) : (
                 <div className="flex flex-1 flex-col items-center justify-center p-8 text-center text-sm text-slate-500">
                   <p>Binary file ({formatBytes(fileSize)}) — preview not available.</p>
                   <a
-                    href={api.downloadUrl(selectedPath)}
+                    href={api.downloadUrl(boardId, selectedPath)}
                     className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800"
                   >
                     <Download className="h-3.5 w-3.5" />

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"fuda/internal/auth"
 )
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
@@ -19,6 +21,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
+	principal, hasPrincipal := auth.FromContext(r.Context())
 	events, unsubscribe := s.bus.Subscribe(r.Context())
 	defer unsubscribe()
 
@@ -39,6 +42,9 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		case evt, ok := <-events:
 			if !ok {
 				return
+			}
+			if hasPrincipal && evt.BoardID != "" && !principal.CanAccessBoard(evt.BoardID) {
+				continue
 			}
 			payload, err := json.Marshal(evt)
 			if err != nil {

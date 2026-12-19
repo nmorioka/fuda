@@ -70,6 +70,11 @@ func (s *Server) Handler() http.Handler {
 	apiMux.HandleFunc("GET /api/info", s.handleInfo)
 	apiMux.HandleFunc("GET /api/events", s.handleSSE)
 
+	apiMux.HandleFunc("GET /api/boards", s.handleListBoards)
+	apiMux.HandleFunc("POST /api/boards", s.handleCreateBoard)
+	apiMux.HandleFunc("PUT /api/boards/{id}", s.handleUpdateBoard)
+	apiMux.HandleFunc("DELETE /api/boards/{id}", s.handleDeleteBoard)
+
 	apiMux.HandleFunc("GET /api/tasks", s.handleListTasks)
 	apiMux.HandleFunc("POST /api/tasks", s.handleCreateTask)
 	apiMux.HandleFunc("GET /api/tasks/{id}", s.handleGetTask)
@@ -77,6 +82,8 @@ func (s *Server) Handler() http.Handler {
 	apiMux.HandleFunc("POST /api/tasks/{id}/move", s.handleMoveTask)
 	apiMux.HandleFunc("DELETE /api/tasks/{id}", s.handleDeleteTask)
 	apiMux.HandleFunc("POST /api/tasks/{id}/comments", s.handleAddComment)
+	apiMux.HandleFunc("POST /api/tasks/{id}/attachments", s.handleAddAttachment)
+	apiMux.HandleFunc("DELETE /api/tasks/{id}/attachments/{attachmentId}", s.handleDeleteAttachment)
 
 	apiMux.HandleFunc("GET /api/audit", s.handleListAudit)
 
@@ -118,6 +125,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 			"name":   p.ActorName,
 			"type":   p.ActorType,
 			"scopes": p.ScopeList(),
+			"boards": p.AllowedBoards,
 		},
 		"mcp": map[string]string{
 			"streamable_http": baseURL + "/mcp",

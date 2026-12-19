@@ -14,7 +14,7 @@ import (
 	"fuda/internal/service"
 )
 
-const ServerVersion = "0.1.0"
+const ServerVersion = "0.2.0"
 
 // Server wraps an MCPServer alongside Streamable HTTP and SSE transport handlers.
 type Server struct {
@@ -68,9 +68,37 @@ func (s *Server) registerTools() {
 	// --- Kanban Tools (Note: tenant_id is intentionally omitted from tool arguments; it comes from auth context) ---
 
 	s.MCP.AddTool(
-		mcp.NewTool("kanban_list_tasks",
-			mcp.WithDescription("List Kanban tasks, optionally filtered by status (todo, progress, review, done). Requires kanban:read scope."),
+		mcp.NewTool("kanban_list_boards",
+			mcp.WithDescription("List Kanban boards accessible to this token. Requires kanban:read scope."),
 			mcp.WithReadOnlyHintAnnotation(true),
+		),
+		s.handleListBoards,
+	)
+
+	s.MCP.AddTool(
+		mcp.NewTool("kanban_create_board",
+			mcp.WithDescription("Create a new Kanban board with its own isolated storage folder. Requires kanban:write scope and unrestricted board access."),
+			mcp.WithString("name",
+				mcp.Required(),
+				mcp.Description("Display name of the board"),
+			),
+			mcp.WithString("id",
+				mcp.Description("Optional URL-safe slug ID (lowercase letters, digits, '-' or '_'). Auto-generated if omitted."),
+			),
+			mcp.WithString("description",
+				mcp.Description("Optional description of the board"),
+			),
+		),
+		s.handleCreateBoard,
+	)
+
+	s.MCP.AddTool(
+		mcp.NewTool("kanban_list_tasks",
+			mcp.WithDescription("List Kanban tasks in a board, optionally filtered by status (todo, progress, review, done). Requires kanban:read scope."),
+			mcp.WithReadOnlyHintAnnotation(true),
+			mcp.WithString("board_id",
+				mcp.Description("Optional board ID (defaults to the token's bound board or 'default')"),
+			),
 			mcp.WithString("status",
 				mcp.Description("Optional status filter"),
 				mcp.Enum("todo", "progress", "review", "done"),
@@ -81,7 +109,7 @@ func (s *Server) registerTools() {
 
 	s.MCP.AddTool(
 		mcp.NewTool("kanban_get_task",
-			mcp.WithDescription("Get full details of a Kanban task including its comments. Requires kanban:read scope."),
+			mcp.WithDescription("Get full details of a Kanban task including its comments and attached file paths. Requires kanban:read scope."),
 			mcp.WithReadOnlyHintAnnotation(true),
 			mcp.WithString("task_id",
 				mcp.Required(),
@@ -93,7 +121,10 @@ func (s *Server) registerTools() {
 
 	s.MCP.AddTool(
 		mcp.NewTool("kanban_create_task",
-			mcp.WithDescription("Create a new Kanban task. Requires kanban:write scope."),
+			mcp.WithDescription("Create a new Kanban task in a board. Requires kanban:write scope."),
+			mcp.WithString("board_id",
+				mcp.Description("Optional board ID (defaults to the token's bound board or 'default')"),
+			),
 			mcp.WithString("title",
 				mcp.Required(),
 				mcp.Description("Short title of the task"),
@@ -172,14 +203,17 @@ func (s *Server) registerTools() {
 		s.handleAddComment,
 	)
 
-	// --- Sandboxed Storage Tools ---
+	// --- Per-Board Sandboxed Storage Tools ---
 
 	s.MCP.AddTool(
 		mcp.NewTool("storage_list_files",
-			mcp.WithDescription("List files and directories inside the sandboxed workspace storage. Requires storage:read scope."),
+			mcp.WithDescription("List files and directories inside a board's sandboxed storage. Requires storage:read scope."),
 			mcp.WithReadOnlyHintAnnotation(true),
+			mcp.WithString("board_id",
+				mcp.Description("Optional board ID (defaults to the token's bound board or 'default')"),
+			),
 			mcp.WithString("path",
-				mcp.Description("Optional relative subdirectory path (defaults to storage root)"),
+				mcp.Description("Optional relative subdirectory path (defaults to board storage root)"),
 			),
 		),
 		s.handleListFiles,
@@ -187,11 +221,14 @@ func (s *Server) registerTools() {
 
 	s.MCP.AddTool(
 		mcp.NewTool("storage_read_file",
-			mcp.WithDescription("Read the text content of a file inside the sandboxed workspace storage. Requires storage:read scope."),
+			mcp.WithDescription("Read the text content of a file inside a board's sandboxed storage. Requires storage:read scope."),
 			mcp.WithReadOnlyHintAnnotation(true),
+			mcp.WithString("board_id",
+				mcp.Description("Optional board ID (defaults to the token's bound board or 'default')"),
+			),
 			mcp.WithString("path",
 				mcp.Required(),
-				mcp.Description("Relative path of the file inside storage"),
+				mcp.Description("Relative path of the file inside board storage"),
 			),
 		),
 		s.handleReadFile,
@@ -199,7 +236,10 @@ func (s *Server) registerTools() {
 
 	s.MCP.AddTool(
 		mcp.NewTool("storage_write_file",
-			mcp.WithDescription("Create or overwrite a file inside the sandboxed workspace storage (subject to quota). Requires storage:write scope."),
+			mcp.WithDescription("Create or overwrite a file inside a board's sandboxed storage (subject to workspace quota). Requires storage:write scope."),
+			mcp.WithString("board_id",
+				mcp.Description("Optional board ID (defaults to the token's bound board or 'default')"),
+			),
 			mcp.WithString("path",
 				mcp.Required(),
 				mcp.Description("Relative path of the file to write"),
@@ -214,8 +254,11 @@ func (s *Server) registerTools() {
 
 	s.MCP.AddTool(
 		mcp.NewTool("storage_delete_file",
-			mcp.WithDescription("Delete a file or directory inside the sandboxed workspace storage. Requires storage:write scope."),
+			mcp.WithDescription("Delete a file or directory inside a board's sandboxed storage. Requires storage:write scope."),
 			mcp.WithDestructiveHintAnnotation(true),
+			mcp.WithString("board_id",
+				mcp.Description("Optional board ID (defaults to the token's bound board or 'default')"),
+			),
 			mcp.WithString("path",
 				mcp.Required(),
 				mcp.Description("Relative path of the file or directory to delete"),
@@ -225,12 +268,46 @@ func (s *Server) registerTools() {
 	)
 }
 
+func (s *Server) handleListBoards(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if _, err := auth.RequireScope(ctx, auth.ScopeKanbanRead); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	boards, err := s.kanban.ListBoards(ctx)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return jsonResult(map[string]any{
+		"boards": boards,
+		"count":  len(boards),
+	})
+}
+
+func (s *Server) handleCreateBoard(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if _, err := auth.RequireScope(ctx, auth.ScopeKanbanWrite); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	name, err := req.RequireString("name")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	board, err := s.kanban.CreateBoard(ctx, service.CreateBoardInput{
+		ID:          req.GetString("id", ""),
+		Name:        name,
+		Description: req.GetString("description", ""),
+	})
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	return jsonResult(board)
+}
+
 func (s *Server) handleListTasks(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	if _, err := auth.RequireScope(ctx, auth.ScopeKanbanRead); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	boardID := req.GetString("board_id", "")
 	status := domain.TaskStatus(req.GetString("status", ""))
-	tasks, err := s.kanban.ListTasks(ctx, status)
+	tasks, err := s.kanban.ListTasks(ctx, boardID, status)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -264,6 +341,7 @@ func (s *Server) handleCreateTask(ctx context.Context, req mcp.CallToolRequest) 
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	task, err := s.kanban.CreateTask(ctx, service.CreateTaskInput{
+		BoardID:     req.GetString("board_id", ""),
 		Title:       title,
 		Description: req.GetString("description", ""),
 		Status:      domain.TaskStatus(req.GetString("status", "")),
@@ -355,12 +433,13 @@ func (s *Server) handleListFiles(ctx context.Context, req mcp.CallToolRequest) (
 	if _, err := auth.RequireScope(ctx, auth.ScopeStorageRead); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	boardID := req.GetString("board_id", "")
 	dir := req.GetString("path", "")
-	files, err := s.storage.ListFiles(ctx, dir)
+	files, err := s.storage.ListFiles(ctx, boardID, dir)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	stats, _ := s.storage.Stats(ctx)
+	stats, _ := s.storage.Stats(ctx, boardID)
 	return jsonResult(map[string]any{
 		"files": files,
 		"stats": stats,
@@ -371,11 +450,12 @@ func (s *Server) handleReadFile(ctx context.Context, req mcp.CallToolRequest) (*
 	if _, err := auth.RequireScope(ctx, auth.ScopeStorageRead); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	boardID := req.GetString("board_id", "")
 	p, err := req.RequireString("path")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	data, err := s.storage.ReadFile(ctx, p)
+	data, err := s.storage.ReadFile(ctx, boardID, p)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -386,6 +466,7 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 	if _, err := auth.RequireScope(ctx, auth.ScopeStorageWrite); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	boardID := req.GetString("board_id", "")
 	p, err := req.RequireString("path")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -394,7 +475,7 @@ func (s *Server) handleWriteFile(ctx context.Context, req mcp.CallToolRequest) (
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	entry, err := s.storage.WriteFile(ctx, p, []byte(content))
+	entry, err := s.storage.WriteFile(ctx, boardID, p, []byte(content))
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -405,11 +486,12 @@ func (s *Server) handleDeleteFile(ctx context.Context, req mcp.CallToolRequest) 
 	if _, err := auth.RequireScope(ctx, auth.ScopeStorageWrite); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
+	boardID := req.GetString("board_id", "")
 	p, err := req.RequireString("path")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	if err := s.storage.DeleteFile(ctx, p); err != nil {
+	if err := s.storage.DeleteFile(ctx, boardID, p); err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 	return jsonResult(map[string]any{

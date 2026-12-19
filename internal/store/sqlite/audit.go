@@ -13,10 +13,14 @@ func (s *Store) Record(ctx context.Context, entry *domain.AuditLog) error {
 	if meta == "" {
 		meta = "{}"
 	}
+	boardID := entry.BoardID
+	if boardID == "" {
+		boardID = domain.DefaultBoardID
+	}
 	res, err := s.db.ExecContext(ctx, `
-INSERT INTO audit_logs (actor_type, actor_name, action, target_type, target_id, summary, metadata, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		string(entry.ActorType), entry.ActorName, entry.Action, entry.TargetType,
+INSERT INTO audit_logs (board_id, actor_type, actor_name, action, target_type, target_id, summary, metadata, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		boardID, string(entry.ActorType), entry.ActorName, entry.Action, entry.TargetType,
 		entry.TargetID, entry.Summary, meta, formatTime(entry.CreatedAt),
 	)
 	if err != nil {
@@ -40,6 +44,17 @@ func (s *Store) List(ctx context.Context, filter domain.AuditFilter) ([]domain.A
 
 	var where []string
 	var args []any
+	if filter.BoardID != "" {
+		where = append(where, "board_id = ?")
+		args = append(args, filter.BoardID)
+	} else if len(filter.AllowedBoards) > 0 {
+		placeholders := make([]string, len(filter.AllowedBoards))
+		for i, b := range filter.AllowedBoards {
+			placeholders[i] = "?"
+			args = append(args, b)
+		}
+		where = append(where, fmt.Sprintf("board_id IN (%s)", strings.Join(placeholders, ",")))
+	}
 	if filter.ActorType != "" {
 		where = append(where, "actor_type = ?")
 		args = append(args, string(filter.ActorType))
@@ -50,7 +65,7 @@ func (s *Store) List(ctx context.Context, filter domain.AuditFilter) ([]domain.A
 	}
 
 	query := `
-SELECT id, actor_type, actor_name, action, target_type, target_id, summary, metadata, created_at
+SELECT id, board_id, actor_type, actor_name, action, target_type, target_id, summary, metadata, created_at
 FROM audit_logs
 `
 	if len(where) > 0 {
@@ -70,7 +85,7 @@ FROM audit_logs
 		var l domain.AuditLog
 		var actorType, createdAt string
 		if err := rows.Scan(
-			&l.ID, &actorType, &l.ActorName, &l.Action, &l.TargetType,
+			&l.ID, &l.BoardID, &actorType, &l.ActorName, &l.Action, &l.TargetType,
 			&l.TargetID, &l.Summary, &l.Metadata, &createdAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan audit log: %w", err)

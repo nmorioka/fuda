@@ -9,11 +9,22 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"fuda/internal/domain"
 )
 
 const schemaSQL = `
+CREATE TABLE IF NOT EXISTS boards (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	description TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
 	id TEXT PRIMARY KEY,
+	board_id TEXT NOT NULL DEFAULT 'default',
 	title TEXT NOT NULL,
 	description TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL DEFAULT 'todo',
@@ -25,8 +36,6 @@ CREATE TABLE IF NOT EXISTS tasks (
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_tasks_status_position ON tasks(status, position, created_at);
 
 CREATE TABLE IF NOT EXISTS comments (
 	id TEXT PRIMARY KEY,
@@ -40,8 +49,24 @@ CREATE TABLE IF NOT EXISTS comments (
 
 CREATE INDEX IF NOT EXISTS idx_comments_task_id ON comments(task_id, created_at);
 
+CREATE TABLE IF NOT EXISTS task_attachments (
+	id TEXT PRIMARY KEY,
+	task_id TEXT NOT NULL,
+	file_path TEXT NOT NULL,
+	file_name TEXT NOT NULL,
+	mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+	size INTEGER NOT NULL DEFAULT 0,
+	uploaded_by TEXT NOT NULL DEFAULT '',
+	uploader_type TEXT NOT NULL DEFAULT 'human',
+	created_at TEXT NOT NULL,
+	FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_attachments_task_id ON task_attachments(task_id, created_at);
+
 CREATE TABLE IF NOT EXISTS audit_logs (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	board_id TEXT NOT NULL DEFAULT 'default',
 	actor_type TEXT NOT NULL,
 	actor_name TEXT NOT NULL,
 	action TEXT NOT NULL,
@@ -51,8 +76,12 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 	metadata TEXT NOT NULL DEFAULT '{}',
 	created_at TEXT NOT NULL
 );
+`
 
+const postMigrationIndexesSQL = `
+CREATE INDEX IF NOT EXISTS idx_tasks_board_status_position ON tasks(board_id, status, position, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_board_id ON audit_logs(board_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_type ON audit_logs(actor_type);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_target_type ON audit_logs(target_type);
 `
@@ -86,7 +115,6 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
 
-	// Explicitly enforce pragmas in case DSN query params behave differently across platforms.
 	pragmas := []string{
 		"PRAGMA journal_mode = WAL;",
 		"PRAGMA busy_timeout = 5000;",
@@ -105,7 +133,61 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
 
+	// Backwards-compatible migrations for existing databases created prior to multi-board support.
+	if err := ensureColumn(ctx, db, "tasks", "board_id", "TEXT NOT NULL DEFAULT 'default'"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := ensureColumn(ctx, db, "audit_logs", "board_id", "TEXT NOT NULL DEFAULT 'default'"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
+	if _, err := db.ExecContext(ctx, postMigrationIndexesSQL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("create indexes: %w", err)
+	}
+
+	// Seed default board if it does not exist yet.
+	now := formatTime(time.Now().UTC())
+	if _, err := db.ExecContext(ctx, `
+INSERT OR IGNORE INTO boards (id, name, description, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?)`,
+		domain.DefaultBoardID, "Main Board", "Default workspace board", now, now,
+	); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("seed default board: %w", err)
+	}
+
 	return &Store{db: db}, nil
+}
+
+func ensureColumn(ctx context.Context, db *sql.DB, table, column, colDef string) error {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, colDef)); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", table, column, err)
+	}
+	return nil
 }
 
 func (s *Store) Close() error {

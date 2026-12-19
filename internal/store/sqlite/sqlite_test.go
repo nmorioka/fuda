@@ -65,12 +65,27 @@ func TestSQLiteKanbanAndAudit(t *testing.T) {
 		t.Fatalf("unexpected comments: %+v", fetched.Comments)
 	}
 
-	list, err := store.ListTasks(ctx, domain.StatusProgress)
+	list, err := store.ListTasks(ctx, domain.DefaultBoardID, domain.StatusProgress)
 	if err != nil {
 		t.Fatalf("ListTasks failed: %v", err)
 	}
 	if len(list) != 1 || list[0].CommentCnt != 1 {
 		t.Fatalf("unexpected task list: %+v", list)
+	}
+
+	// Create second board and verify task isolation
+	board2 := &domain.Board{
+		ID:        "project-b",
+		Name:      "Project B",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := store.CreateBoard(ctx, board2); err != nil {
+		t.Fatalf("CreateBoard failed: %v", err)
+	}
+	b2Tasks, err := store.ListTasks(ctx, "project-b", "")
+	if err != nil || len(b2Tasks) != 0 {
+		t.Fatalf("expected 0 tasks in project-b, got %d (err=%v)", len(b2Tasks), err)
 	}
 
 	// Audit log persistence and filtering

@@ -1,5 +1,7 @@
 import type {
+  Attachment,
   AuditLog,
+  Board,
   Comment,
   FileContent,
   FileEntry,
@@ -13,6 +15,7 @@ import type {
 
 const TOKEN_KEY = 'fuda_api_token';
 const ACTOR_KEY = 'fuda_actor_name';
+const BOARD_KEY = 'fuda_active_board';
 
 export function getSavedToken(): string {
   return localStorage.getItem(TOKEN_KEY) ?? '';
@@ -32,6 +35,14 @@ export function getSavedActorName(): string {
 
 export function saveActorName(name: string): void {
   localStorage.setItem(ACTOR_KEY, name.trim() || 'Human');
+}
+
+export function getSavedBoardId(): string {
+  return localStorage.getItem(BOARD_KEY) ?? 'default';
+}
+
+export function saveBoardId(boardId: string): void {
+  localStorage.setItem(BOARD_KEY, boardId || 'default');
 }
 
 function buildHeaders(extra?: HeadersInit): Headers {
@@ -77,14 +88,37 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getInfo: () => request<ServerInfo>('/api/info'),
 
-  listTasks: (status?: TaskStatus) => {
-    const q = status ? `?status=${encodeURIComponent(status)}` : '';
-    return request<{ tasks: Task[] }>(`/api/tasks${q}`).then((r) => r.tasks);
+  listBoards: () => request<{ boards: Board[] }>('/api/boards').then((r) => r.boards),
+
+  createBoard: (input: { id?: string; name: string; description?: string }) =>
+    request<Board>('/api/boards', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  updateBoard: (id: string, input: { name?: string; description?: string }) =>
+    request<Board>(`/api/boards/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+
+  deleteBoard: (id: string) =>
+    request<{ deleted: string }>(`/api/boards/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  listTasks: (boardId: string, status?: TaskStatus) => {
+    const sp = new URLSearchParams();
+    if (boardId) sp.set('board_id', boardId);
+    if (status) sp.set('status', status);
+    const qs = sp.toString();
+    return request<{ tasks: Task[] }>(`/api/tasks${qs ? `?${qs}` : ''}`).then((r) => r.tasks);
   },
 
   getTask: (id: string) => request<TaskWithComments>(`/api/tasks/${encodeURIComponent(id)}`),
 
   createTask: (input: {
+    board_id: string;
     title: string;
     description?: string;
     status?: TaskStatus;
@@ -128,8 +162,36 @@ export const api = {
       body: JSON.stringify({ content }),
     }),
 
-  listAudit: (params?: { actor_type?: string; target_type?: string; limit?: number }) => {
+  uploadAttachments: (taskId: string, files: File[]) => {
+    const form = new FormData();
+    for (const file of files) {
+      form.append('file', file);
+    }
+    return request<{ attachments: Attachment[] }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/attachments`,
+      {
+        method: 'POST',
+        body: form,
+      },
+    ).then((r) => r.attachments);
+  },
+
+  deleteAttachment: (taskId: string, attachmentId: string) =>
+    request<{ deleted: string }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/attachments/${encodeURIComponent(attachmentId)}`,
+      {
+        method: 'DELETE',
+      },
+    ),
+
+  listAudit: (params?: {
+    board_id?: string;
+    actor_type?: string;
+    target_type?: string;
+    limit?: number;
+  }) => {
     const sp = new URLSearchParams();
+    if (params?.board_id) sp.set('board_id', params.board_id);
     if (params?.actor_type) sp.set('actor_type', params.actor_type);
     if (params?.target_type) sp.set('target_type', params.target_type);
     if (params?.limit) sp.set('limit', String(params.limit));
@@ -137,22 +199,29 @@ export const api = {
     return request<{ logs: AuditLog[] }>(`/api/audit${qs ? `?${qs}` : ''}`).then((r) => r.logs);
   },
 
-  listFiles: (dir = '') => {
-    const q = dir ? `?path=${encodeURIComponent(dir)}` : '';
-    return request<{ files: FileEntry[]; stats: StorageStats }>(`/api/storage/files${q}`);
+  listFiles: (boardId: string, dir = '') => {
+    const sp = new URLSearchParams();
+    if (boardId) sp.set('board_id', boardId);
+    if (dir) sp.set('path', dir);
+    return request<{ files: FileEntry[]; stats: StorageStats }>(
+      `/api/storage/files?${sp.toString()}`,
+    );
   },
 
-  readFile: (path: string) =>
-    request<FileContent>(`/api/storage/file?path=${encodeURIComponent(path)}`),
+  readFile: (boardId: string, path: string) => {
+    const sp = new URLSearchParams({ board_id: boardId, path });
+    return request<FileContent>(`/api/storage/file?${sp.toString()}`);
+  },
 
-  writeFile: (path: string, content: string) =>
+  writeFile: (boardId: string, path: string, content: string) =>
     request<FileEntry>('/api/storage/file', {
       method: 'PUT',
-      body: JSON.stringify({ path, content }),
+      body: JSON.stringify({ board_id: boardId, path, content }),
     }),
 
-  uploadFile: (file: File, dir = '') => {
+  uploadFile: (boardId: string, file: File, dir = '') => {
     const form = new FormData();
+    form.append('board_id', boardId);
     form.append('file', file);
     if (dir) form.append('dir', dir);
     return request<FileEntry>('/api/storage/upload', {
@@ -161,14 +230,23 @@ export const api = {
     });
   },
 
-  deleteFile: (path: string) =>
-    request<{ deleted: string }>(`/api/storage/file?path=${encodeURIComponent(path)}`, {
+  deleteFile: (boardId: string, path: string) => {
+    const sp = new URLSearchParams({ board_id: boardId, path });
+    return request<{ deleted: string }>(`/api/storage/file?${sp.toString()}`, {
       method: 'DELETE',
-    }),
+    });
+  },
 
-  downloadUrl: (path: string) => {
+  downloadUrl: (boardId: string, path: string) => {
     const token = getSavedToken();
-    const sp = new URLSearchParams({ path, download: '1' });
+    const sp = new URLSearchParams({ board_id: boardId, path, download: '1' });
+    if (token) sp.set('token', token);
+    return `/api/storage/file?${sp.toString()}`;
+  },
+
+  previewUrl: (boardId: string, path: string) => {
+    const token = getSavedToken();
+    const sp = new URLSearchParams({ board_id: boardId, path, inline: '1' });
     if (token) sp.set('token', token);
     return `/api/storage/file?${sp.toString()}`;
   },
