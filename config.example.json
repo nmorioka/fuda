@@ -1,0 +1,28 @@
+{
+  "addr": "127.0.0.1:8080",
+  "data_dir": "./data",
+  "quota_mb": 100,
+  "require_ui_auth": false,
+  "tokens": [
+    {
+      "name": "claude-agent",
+      "token": "fuda_replace_with_strong_secret_1",
+      "actor_type": "agent",
+      "scopes": [
+        "kanban:read",
+        "kanban:write",
+        "storage:read",
+        "storage:write"
+      ]
+    },
+    {
+      "name": "readonly-reviewer",
+      "token": "fuda_replace_with_strong_secret_2",
+      "actor_type": "agent",
+      "scopes": [
+        "kanban:read",
+        "storage:read"
+      ]
+    }
+  ]
+}

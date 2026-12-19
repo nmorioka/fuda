@@ -1,0 +1,14 @@
+# Binaries & build artifacts
+/fuda
+/dist/
+/web/dist/
+/web/node_modules/
+*.tsbuildinfo
+
+# Local runtime data & secrets
+/data/
+config.json
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
